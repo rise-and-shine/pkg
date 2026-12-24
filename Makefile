@@ -9,6 +9,6 @@ lint:
 	golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
 
 
-# Tests that need PostgreSQL (taskmill) skip unless TEST_POSTGRES_DSN names a database.
+# Tests that need PostgreSQL (taskmill, alert) skip unless TEST_POSTGRES_DSN names a database.
 test:
 	go test ./...

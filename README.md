@@ -31,8 +31,8 @@ make lint
 make test
 ```
 
-The taskmill tests need a real PostgreSQL. They are skipped unless `TEST_POSTGRES_DSN` names an existing database,
-in which they create the `taskmill` schema:
+The taskmill tests and two of the alert tests need a real PostgreSQL. They are skipped unless `TEST_POSTGRES_DSN`
+names an existing database, in which they create the `taskmill` schema and an `alert_…` schema of each test:
 
 ```bash
 TEST_POSTGRES_DSN='postgres://postgres:postgres@localhost:5432/taskmill_test?sslmode=disable' make test
