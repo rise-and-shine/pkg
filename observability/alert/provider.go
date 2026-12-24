@@ -15,6 +15,8 @@ import (
 )
 
 const (
+	loggerName = "alert_provider"
+
 	handleTimeout = 3 * time.Second
 )
 
@@ -47,9 +49,10 @@ type errorInfo struct {
 // alertProvider implements the Provider interface by storing errors in PostgreSQL
 // and sending notifications to Discord or Telegram with cooldown management.
 type alertProvider struct {
-	cfg      Config
-	store    *store
-	notifier notifier
+	cfg       Config
+	store     *store
+	notifier  notifier
+	onFailure func(err error)
 }
 
 func (ap *alertProvider) SendError(
@@ -91,27 +94,58 @@ func (ap *alertProvider) SendError(
 	return nil
 }
 
+// processAlert announces the error, unless its operation was announced within the cooldown.
+//
+// The record is marked before the send, so that no other error of the operation is announced meanwhile.
+// When the alert reached nobody the mark is taken back: the operation's next error is announced again.
 func (ap *alertProvider) processAlert(ctx context.Context, rec errorRecord) {
-	log := logger.Named("alert_provider").WithContext(ctx)
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handleTimeout)
+	defer recoverPanic()
+
+	ctx = context.WithoutCancel(ctx)
+	log := logger.Named(loggerName).WithContext(ctx)
+
+	info, err := ap.claim(ctx, rec)
+	if errors.Is(err, errAlertCooldown) {
+		return
+	}
+	if err != nil {
+		log.Warnx(err)
+		ap.onFailure(err)
+		return
+	}
+
+	err = ap.notifier.notify(ctx, info)
+	if err == nil {
+		return
+	}
+
+	log.Warnx(err)
+	ap.onFailure(err)
+
+	if errx.IsCodeIn(err, codeNotDelivered) {
+		if releaseErr := ap.release(ctx, rec); releaseErr != nil {
+			log.Warnx(releaseErr)
+		}
+	}
+}
+
+// claim marks the error as the one to announce and collects what the message says.
+// It fails with errAlertCooldown when another error of the operation holds the mark.
+func (ap *alertProvider) claim(ctx context.Context, rec errorRecord) (errorInfo, error) {
+	ctx, cancel := context.WithTimeout(ctx, handleTimeout)
 	defer cancel()
 
-	err := ap.store.checkAndMarkAlerted(ctx, rec, ap.cfg.CooldownMinutes)
-	if err != nil {
-		if errors.Is(err, errAlertCooldown) {
-			return
-		}
-		log.Warnx(err)
-		return
+	if err := ap.store.checkAndMarkAlerted(ctx, rec, ap.cfg.CooldownMinutes); err != nil {
+		return errorInfo{}, err
 	}
 
+	// The alert goes out without its frequency rather than not at all.
 	frequency, err := ap.store.getErrorFrequency(ctx, rec.Service, rec.Operation, ap.cfg.CooldownMinutes)
 	if err != nil {
-		log.Warnx(err)
-		return
+		logger.Named(loggerName).WithContext(ctx).Warnx(err)
 	}
 
-	info := errorInfo{
+	return errorInfo{
 		code:             rec.Code,
 		message:          rec.Message,
 		service:          rec.Service,
@@ -119,11 +153,41 @@ func (ap *alertProvider) processAlert(ctx context.Context, rec errorRecord) {
 		details:          rec.Details,
 		frequency:        frequency,
 		frequencyMinutes: ap.cfg.CooldownMinutes,
+	}, nil
+}
+
+func (ap *alertProvider) release(ctx context.Context, rec errorRecord) error {
+	ctx, cancel := context.WithTimeout(ctx, handleTimeout)
+	defer cancel()
+
+	return ap.store.unmarkAlerted(ctx, rec)
+}
+
+// checkNotifier says in the log whether the channel refuses the bot token.
+// Without it a wrong token would show only when the first alert is lost.
+func (ap *alertProvider) checkNotifier() {
+	defer recoverPanic()
+
+	err := ap.notifier.check()
+	if err == nil {
+		return
 	}
 
-	notifyErr := ap.notifier.notify(ctx, info)
-	if notifyErr != nil {
-		log.Warnx(notifyErr)
+	log := logger.Named(loggerName)
+	if errx.IsCodeIn(err, codeBotRefused) {
+		log.Errorx(err)
+		ap.onFailure(err)
+		return
+	}
+
+	log.Warnx(err)
+}
+
+// recoverPanic ends a background goroutine's panic in the log. Nothing above it would stop the panic,
+// and the whole process would end for the sake of an alert.
+func recoverPanic() {
+	if r := recover(); r != nil {
+		logger.Named(loggerName).Errorf("panicked: %v", r)
 	}
 }
 
@@ -245,6 +309,17 @@ func (s *store) checkAndMarkAlerted(ctx context.Context, e errorRecord, cooldown
 	}
 
 	return nil
+}
+
+// unmarkAlerted takes back the mark of an alert that reached nobody.
+func (s *store) unmarkAlerted(ctx context.Context, e errorRecord) error {
+	_, err := s.db.NewRaw(`
+		UPDATE ?
+		SET alerted = false
+		WHERE id = ?
+	`, bun.Safe(s.table), e.ID).Exec(ctx)
+
+	return errx.Wrap(err)
 }
 
 func (s *store) getErrorFrequency(ctx context.Context, service, operation string, minutesBack int) (int, error) {

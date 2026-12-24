@@ -31,7 +31,7 @@ type Config struct {
 	// for the same service+operation combination.
 	CooldownMinutes int `yaml:"cooldown_minutes" default:"5"`
 
-	// SendTimeout is the timeout duration for sending a notification.
+	// SendTimeout bounds one call to Telegram.
 	SendTimeout time.Duration `yaml:"send_timeout" default:"3s"`
 
 	// Schema is the PostgreSQL schema for the errors table.
@@ -62,9 +62,22 @@ type Provider interface {
 	SendError(ctx context.Context, errCode, msg, operation string, details map[string]string) error
 }
 
+// Option changes how a provider is built.
+type Option func(*alertProvider)
+
+// WithFailureHook sets a function the provider calls when a stored error could not be announced,
+// and when the channel refuses the bot token at the start. An alert in its cooldown is no failure.
+// The error never holds the token. The hook runs in the background, possibly in several goroutines at once.
+func WithFailureHook(hook func(err error)) Option {
+	return func(ap *alertProvider) { ap.onFailure = hook }
+}
+
 // NewProvider creates a new alert provider.
 // If cfg.Provider is noop, it returns a no-op provider.
-func NewProvider(cfg Config, db *bun.DB) (Provider, error) {
+//
+// It never waits for the channel: an unreachable Telegram must not stop the caller's start.
+// The bot token is checked in the background, and a refused one is an error in the log.
+func NewProvider(cfg Config, db *bun.DB, opts ...Option) (Provider, error) {
 	if cfg.Provider == provideNoop {
 		return &noOpProvider{}, nil
 	}
@@ -79,11 +92,19 @@ func NewProvider(cfg Config, db *bun.DB) (Provider, error) {
 		return nil, errx.Wrap(err)
 	}
 
-	return &alertProvider{
-		cfg:      cfg,
-		store:    s,
-		notifier: n,
-	}, nil
+	ap := &alertProvider{
+		cfg:       cfg,
+		store:     s,
+		notifier:  n,
+		onFailure: func(error) {},
+	}
+	for _, opt := range opts {
+		opt(ap)
+	}
+
+	go ap.checkNotifier()
+
+	return ap, nil
 }
 
 // noOpProvider is a no-operation alert provider that does nothing.
@@ -110,25 +131,26 @@ var (
 // This should be called during application startup to configure the global alert provider.
 // This should be called before any alert functions are used.
 // The db parameter is the bun.DB connection used for storing error records.
-// When cfg.Disable is true, db can be nil.
+// When cfg.Provider is noop, db can be nil.
 // Returns an error if:
 // - The provider creation fails;
 // - SetGlobal is called more than once.
-func SetGlobal(cfg Config, db *bun.DB) error {
+func SetGlobal(cfg Config, db *bun.DB, opts ...Option) error {
 	var err error
 	called := false
 
 	setOnce.Do(func() {
+		called = true
+
 		// Prevent lazy initialization from happening after this
 		initOnce.Do(func() {})
 
-		provider, providerErr := NewProvider(cfg, db)
+		provider, providerErr := NewProvider(cfg, db, opts...)
 		if providerErr != nil {
 			err = fmt.Errorf("[alert]: failed to initialize global alert provider: %w", providerErr)
 			return
 		}
 		global.Store(provider)
-		called = true
 	})
 
 	if !called {
